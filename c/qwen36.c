@@ -1221,6 +1221,7 @@ static float *load_t_n(Model *m, const char *name, int64_t want) {
     return p;
 }
 
+static void keep_load(const char *path, int n_layers, int n_exp);   /* defined above moe() */
 static void model_init_range(Model *m, const char *snap, int cap, int bits,
                              int layer_begin, int layer_end,
                              int load_boundaries, int allocate_state) {
@@ -1341,6 +1342,8 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
           int64_t h = rt_load(up);
           if (h > 0) fprintf(stderr, "[USAGE] expert history: %lld selections (%s)\n",
                              (long long)h, up); } }
+    { const char *kp = getenv("EXPERT_KEEP");
+      if (kp && *kp) keep_load(kp, c->n_layers, c->n_experts); }
     m->hot_pinned = 0; m->freq_token_count = 0;
     m->hot_n         = getenv("HOT")    ? atoi(getenv("HOT"))    : 0;
     m->warmup_tokens = getenv("WARMUP") ? atoi(getenv("WARMUP")) : 5;
@@ -1866,6 +1869,40 @@ static void qwen_shared_experts_cpu(Model *m, Layer *l, const float *x, int S,
 /* MoE: grouped top-k routing (+ optional router bias) + shared expert.
  * Mirrors HF Qwen3 MoE: softmax(gate), optional group-limited top-k, normalized
  * weights, sum routed experts, then add the un-gated shared expert. */
+/* EXPERT_KEEP=<path>: restrict routing to a subset of experts, per layer.
+ * File format, one line per layer: "<layer> <e1>,<e2>,..."; layers absent from the
+ * file keep every expert. Masked experts have their router probability zeroed
+ * before top-k selection, so they are never chosen; the surviving top-k weights are
+ * renormalised by the existing HF-compatible step below, which is exactly the
+ * semantics wanted for an ablation ("run the model with only these experts").
+ * Inert unless the variable is set. */
+static uint8_t *g_keep = NULL;      /* [n_layers * n_experts], 1 = selectable */
+
+static void keep_load(const char *path, int n_layers, int n_exp)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "[keep] cannot open %s\n", path); exit(1); }
+    g_keep = (uint8_t *)calloc((size_t)n_layers * n_exp, 1);
+    char *line = NULL; size_t cap = 0; long kept = 0; int rows = 0;
+    uint8_t *seen = (uint8_t *)calloc(n_layers, 1);
+    while (getline(&line, &cap, f) > 0) {
+        char *sp = strchr(line, ' ');
+        if (!sp) continue;
+        int layer = atoi(line);
+        if (layer < 0 || layer >= n_layers) continue;
+        seen[layer] = 1; rows++;
+        for (char *t = strtok(sp, ","); t; t = strtok(NULL, ",")) {
+            int e = atoi(t);
+            if (e >= 0 && e < n_exp) { g_keep[(size_t)layer * n_exp + e] = 1; kept++; }
+        }
+    }
+    for (int l = 0; l < n_layers; l++)      /* a layer not named keeps everything */
+        if (!seen[l]) { for (int e = 0; e < n_exp; e++) g_keep[(size_t)l * n_exp + e] = 1; kept += n_exp; }
+    free(seen); free(line); fclose(f);
+    fprintf(stderr, "[keep] %s: %d layers restricted, %.1f experts/layer selectable\n",
+            path, rows, (double)kept / n_layers);
+}
+
 static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
     Cfg *c = &m->c; int D = c->hidden, E = c->n_experts, K = c->topk, I = c->inter;
     float *logits = falloc((int64_t)S*E);
@@ -1888,6 +1925,10 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
             else { for (int e = 0; e < E; e++) ema[e] = (1.f - m->pilot_smooth)*pr[e] + m->pilot_smooth*ema[e]; }
         }
         softmax_row(pr, E);
+        if (g_keep) {                       /* ablation: zero non-selectable experts */
+            const uint8_t *kp = g_keep + (size_t)layer * E;
+            for (int e = 0; e < E; e++) if (!kp[e]) pr[e] = 0.f;
+        }
         /* group-limited top-k selection */
         uint8_t keep[1024]; int Ec = E < 1024 ? E : 1024;
         if (c->n_group > 1 && c->n_group <= Ec) {
